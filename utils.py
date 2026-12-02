@@ -1,9 +1,8 @@
 # %%[Imports]
-from ast import Div
-import pandas as pd
 import datetime as dt
-import numpy as np
 import warnings
+
+import pandas as pd
 
 import params as prms
 
@@ -11,40 +10,69 @@ import params as prms
 def lstdff(cats, excats):
     return list(set(cats).difference(set(excats)))
 
+def nxtyr(start):
+    # Same calendar day one year later. 29 Feb maps to 28 Feb instead of crashing.
+    return pd.Timestamp(start) + pd.DateOffset(years=1)
+
+def nmbrwks(start, end):
+    # Number of weeks from 'start' to 'end' (both days inclusive).
+    # At least 1 week (avoids division by ~0 right after the start)
+    # and at most 52 weeks (one full year, same convention as per="year").
+    days = (pd.Timestamp(end).normalize() - pd.Timestamp(start).normalize()).days + 1
+    return min(52, max(1, days / 7))
+
 def cmptdltks(start):
-    if isinstance(start, dt.datetime):
-        min_week = start.isocalendar().week
-    else:
+    # Weeks from 'start' to the end of its calendar year.
+    if not isinstance(start, dt.datetime):
         raise Exception(f"'start' has to be datetime but is {start}")
-    return (52 - min_week + 1)
+    return nmbrwks(start, dt.datetime(start.year, 12, 31))
+
+def smtm(w, cat=""):
+    # Total time (Timedelta) in 'w'.
+    # cat == "": all categories except EXCLUDEDCATEGORIES.
+    # cat == "TA" etc.: only that category.
+    if cat == "":
+        return w.loc[~w["category"].isin(prms.EXCLUDEDCATEGORIES), "diff"].sum()
+    return w["diff" + cat].sum()
+
+def frmthm(hours):
+    # 41.5 -> "41:30"
+    minutes = int(round(hours * 60))
+    return "{:02}:{:02}".format(minutes // 60, minutes % 60)
 
 def cntrimport(path, prsdts = 0, skprows =1):
     wh = pd.read_csv(path, parse_dates=[prsdts], skiprows=skprows)
-    wh["category"] = wh["category"].map(lambda x: x.strip())
+    wh["category"] = wh["category"].str.strip()
     if not wh["category"].isin(prms.CATEGORIES).all():
         raise Exception("There is a wrong Category\n"
                         f"in line {wh[~wh['category'].isin(prms.CATEGORIES)]}")
     for ind in ["start", "end"]:
-        wh[ind] = wh[ind].apply(lambda x: dt.datetime.strptime(x, '%H-%M'))
+        wh[ind] = wh[ind].apply(lambda x: dt.datetime.strptime(x.strip(), '%H-%M'))
     wh = ppnddffrncs(wh)
+    # Cumulative sums below need chronological order.
+    # The original index is kept, so row numbers still refer to the csv.
+    wh = wh.sort_values(["date", "start"], kind="stable")
     return wh
 
 def ppndwkhrssm(wh, start):
-    wh = wh.assign(week=wh["date"].dt.isocalendar().week)
-    wh = wh.assign(year=wh["date"].dt.year)
-    grouped = wh.groupby(["week", "year"])
+    # Weekly sums are grouped by ISO year and ISO week.
+    # (Grouping by ISO week and calendar year mixed up the weeks around New Year.)
+    # Running totals (weeksum_total) restart every calendar year.
+    iso = wh["date"].dt.isocalendar()
+    wh = wh.assign(isoyear=iso["year"], week=iso["week"], year=wh["date"].dt.year)
+    incl = ~wh["category"].isin(prms.EXCLUDEDCATEGORIES)
+    grouped = wh.groupby(["isoyear", "week"])
     groupey = wh.groupby("year")
-    grouped_ = wh.loc[~wh["category"].isin(prms.EXCLUDEDCATEGORIES),:].groupby(["week", "year"])
-    groupey_ = wh.loc[~wh["category"].isin(prms.EXCLUDEDCATEGORIES),:].groupby("year")
+    grouped_ = wh.loc[incl, :].groupby(["isoyear", "week"])
+    groupey_ = wh.loc[incl, :].groupby("year")
     for cat in ([""] + prms.CATEGORIES):
         if cat == "":
-            wh.loc[:,"weeksum" + cat] = grouped_["diff" + cat].transform("sum")
-            wh.loc[:,"weeksum_total" + cat] = groupey_["diff" + cat].transform("cumsum")
+            wh["weeksum" + cat] = grouped_["diff" + cat].transform("sum")
+            wh["weeksum_total" + cat] = groupey_["diff" + cat].transform("cumsum")
         else:
-            wh.loc[:, "weeksum" + cat] = grouped["diff" + cat].transform("sum")
-            wh.loc[:, "weeksum_total" + cat] = groupey["diff" + cat].transform("cumsum")
-    wh = wh.drop("week", axis=1)
-    wh = wh.drop("year", axis=1)
+            wh["weeksum" + cat] = grouped["diff" + cat].transform("sum")
+            wh["weeksum_total" + cat] = groupey["diff" + cat].transform("cumsum")
+    wh = wh.drop(columns=["isoyear", "week", "year"])
     return wh
 
 def chckclndr(calendar, wh, start):
@@ -57,13 +85,14 @@ def chckclndr(calendar, wh, start):
         else:
             calendar = False
     if calendar:
-        w = wh.loc[wh["date"].dt.year == start.year, :]
+        # Calendar year of 'start', counted from 'start' on. This is the same
+        # period the weekly averages divide by (see cmptdltks).
+        cond = (wh["date"].dt.year == start.year) & (start <= wh["date"])
+        w = wh.loc[cond, :]
     else:
-        cond_ = start <= wh.date
-        cond = wh.date <= dt.datetime(start.year + 1,
-                                      start.month,
-                                      start.day)
-        cond = cond & cond_
+        # Contract year: [start, start + 1 year). The end is excluded,
+        # so the anniversary day belongs to the next contract year only.
+        cond = (start <= wh["date"]) & (wh["date"] < nxtyr(start))
         w = wh.loc[cond, :]
     return w
 
@@ -73,25 +102,19 @@ def cmptvrgfrwks(wh, start, col="weeksum",
     if per not in prms.PERLIST:
         raise Exception(f"'per' has to be one of {prms.PERLIST} but is {per}")
     w = chckclndr(per, wh, start)
+    today = dt.datetime.now()
     if per == "calendaryear":
         div = cmptdltks(start)
     elif per == "calendarweek":
-        div = dt.datetime.now().week + 1
-        div -= start.isocalendar().week
+        div = nmbrwks(start, min(today, dt.datetime(start.year, 12, 31)))
     elif per == "year":
         div = 52
     elif per == "week":
-        div = dt.datetime.now() - start + dt.timedelta(days=1)
-        if div <= dt.timedelta(days=7):
-            div = 1
-        else:
-            div = div.total_seconds() / 604800  # 60^2*24*7
-    w = w.assign(week=w["date"].dt.isocalendar().week)
-    w = w.assign(year=w["date"].dt.year)
-    mean_per_weekyear = w.groupby(["week", "year"])[col].mean()
-    sum_per_weeks = mean_per_weekyear.sum()
-    aver = sum_per_weeks / (div * prms.HLDYCRR)
-    aver = aver.total_seconds()
+        div = nmbrwks(start, min(today, nxtyr(start) - dt.timedelta(days=1)))
+    # Sum the single entries inside the period. (Summing weekly sums counted
+    # hours from days before 'start' if 'start' was in the middle of a week.)
+    total = smtm(w, col[len("weeksum"):])
+    aver = total.total_seconds() / (div * prms.HLDYCRR)
 
     if format_to_HM:
         hours = aver // 3600
@@ -103,19 +126,21 @@ def cmptvrgfrwks(wh, start, col="weeksum",
         return aver
 
 def chckdffs(wh):
-    if any(wh["diff"] < pd.to_timedelta(0)):
+    neg = wh["diff"] < pd.Timedelta(0)
+    if neg.any():
         raise Exception("There is an Error in the reported time.\n"
                         " Negative time difference "
-                        f"at line: {wh.index[wh['diff'] < pd.to_timedelta(0)][0]}")
+                        f"at line: {wh.index[neg][0]}\n"
+                        f"{wh.loc[neg, ['date', 'start', 'end', 'category']]}")
 
-    test = wh[["diff", "date"]].copy()
-    test["diff"] = pd.to_timedelta(test["diff"], unit="min")
-    test = wh.groupby(test["date"].dt.date)["diff"].sum()
-
-    if any(test > pd.to_timedelta(24, unit="h")):
+    perday = wh.groupby(wh["date"].dt.date)["diff"].sum()
+    over = perday[perday > pd.to_timedelta(24, unit="h")]
+    if len(over) > 0:
+        rows = wh.loc[wh["date"].dt.date == over.index[0], :]
         raise Exception("There is an Error in the reported time.\n"
                         " Day with more than 24h "
-                        f"at: {wh.loc[wh['date'] == str(test.index[test > pd.to_timedelta(24,unit='H')][0]),:].index}")
+                        f"at: {list(rows.index)}\n"
+                        f"{rows[['date', 'start', 'end', 'category']]}")
     return None
 
 def ppnddffrncs(wh):
@@ -168,4 +193,3 @@ def prntvrg(wh, start, col, calendar):
     else:
         raise Exception("There is a category which is not classified correctly.")
     return None
-
